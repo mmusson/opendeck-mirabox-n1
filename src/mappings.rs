@@ -35,6 +35,7 @@ pub struct DeviceSpec {
 pub const SPECS: &[DeviceSpec] = &[
     DeviceSpec { vid: 0x6603, pid: 0x1000, kind: Kind::N1 },
     DeviceSpec { vid: 0x0300, pid: 0x3007, kind: Kind::N1 },
+    DeviceSpec { vid: 0x5548, pid: 0x1002, kind: Kind::N1 },
 ];
 
 /// HID queries for every supported device, derived from `SPECS`.
