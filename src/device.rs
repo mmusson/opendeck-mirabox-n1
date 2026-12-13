@@ -304,6 +304,14 @@ pub async fn handle_set_image(device: &Device, evt: SetImageEvent) -> Result<(),
 
             let image = load_from_memory_with_format(body.as_slice(), image::ImageFormat::Jpeg)?;
 
+            // Strip tiles abut on a continuous panel, so the gap between them — and the
+            // alignment with the keys below — has to be baked into the image.
+            let image = if is_encoder {
+                kind.letterbox_encoder_image(image)
+            } else {
+                image
+            };
+
             device
                 .set_button_image(device_index(position), format, image)
                 .await?;

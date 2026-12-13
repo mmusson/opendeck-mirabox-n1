@@ -1,3 +1,4 @@
+use image::{DynamicImage, Rgb, RgbImage, imageops::FilterType, imageops::overlay};
 use mirajazz::{
     device::DeviceQuery,
     types::{HidDeviceInfo, ImageFormat, ImageMirroring, ImageMode, ImageRotation},
@@ -7,11 +8,46 @@ use mirajazz::{
 pub const DEVICE_NAMESPACE: &str = "n1";
 
 // Mirabox N1: 15 LCD keys arranged like a numpad — 5 rows x 3 columns.
-// Encoders (3): 0 = knob (rotate + press), 1 = extra button A, 2 = extra button B.
+// Encoders (3), ordered left-to-right as `src/inputs.rs` maps them:
+// 0 = extra button A, 1 = extra button B, 2 = knob (rotate + press).
 pub const ROW_COUNT: usize = 5;
 pub const COL_COUNT: usize = 3;
 pub const KEY_COUNT: usize = ROW_COUNT * COL_COUNT;
 pub const ENCODER_COUNT: usize = 3;
+
+// Screen strip geometry, dialled in on hardware with `examples/strip_align.rs`, which draws the
+// same test pattern on the keys and the strip and lets each value be adjusted from the knob until
+// the two line up.
+//
+// The strip is ONE continuous 420x80 display with no physical gaps. Each encoder's image is
+// drawn 1:1 at a fixed origin — 0, 150, 300, measured with `examples/strip_origins.rs` — so the
+// three tiles are 150 apart and any gap between them has to be part of the image itself.
+//
+// 150 is also the key column pitch (19mm at 7.92 px/mm), which is what makes this work: because
+// the tiles repeat on the same pitch as the keys, one inset aligns all three.
+//
+// The strip's left edge lines up with the LIT edge of the first key image, not with the keycap,
+// so the artwork starts at x=0 with no inset: tile N's origin already sits over key column N's
+// image. The artwork is one key's lit area, 14mm = 111px, and the remaining 39px at the right of
+// each tile is black — that padding is what reads as the gap between the three images.
+//
+// The last tile is truncated: the panel ends at 420, so only 120 of its 150 px are visible. The
+// artwork ends at 415, inside that, but anything relying on the full width would be cut.
+pub const STRIP_WIDTH: usize = 420;
+pub const STRIP_HEIGHT: usize = 80;
+pub const SEGMENT_WIDTH: usize = 150;
+
+/// Visible width of the artwork inside each strip tile: one key's lit area, so a strip image
+/// matches the key image below it.
+pub const SEGMENT_CONTENT_WIDTH: usize = 111;
+
+/// Left inset of the artwork within its tile. Zero: the strip's left edge is already level with
+/// the first key image's left edge, so the artwork is flush and all the padding falls right.
+pub const SEGMENT_CONTENT_X: usize = 0;
+
+// The artwork must fit inside its tile, and inside the truncated last one.
+const _: () = assert!(SEGMENT_CONTENT_X + SEGMENT_CONTENT_WIDTH <= SEGMENT_WIDTH);
+const _: () = assert!(2 * SEGMENT_WIDTH + SEGMENT_CONTENT_X + SEGMENT_CONTENT_WIDTH <= STRIP_WIDTH);
 
 #[derive(Debug, Clone)]
 pub enum Kind {
@@ -88,10 +124,11 @@ impl Kind {
     }
 
     pub fn image_format(&self) -> ImageFormat {
-        // Determined on hardware: N1 key LCDs are 108x104 (landscape), upright, no mirror.
+        // Dialled in with `examples/strip_align.rs`: at the previous 108x104 the panel clipped the
+        // image on the right and, badly, at the bottom. 96x88 is the largest that lands whole.
         ImageFormat {
             mode: ImageMode::JPEG,
-            size: (108, 104),
+            size: (96, 88),
             rotation: ImageRotation::Rot0,
             mirror: ImageMirroring::None,
         }
@@ -99,14 +136,36 @@ impl Kind {
 
     /// Image format for the screen-strip segments (one slot per encoder). The strip shares the
     /// keys' image protocol; segments live at device indices KEY_COUNT + encoder_position.
-    /// 80x80 centers each segment over its column (determined on hardware).
+    ///
+    /// This is the whole tile, not the visible artwork — see `letterbox_encoder_image`.
     pub fn encoder_image_format(&self) -> ImageFormat {
         ImageFormat {
             mode: ImageMode::JPEG,
-            size: (80, 80),
+            size: (SEGMENT_WIDTH, STRIP_HEIGHT),
             rotation: ImageRotation::Rot0,
             mirror: ImageMirroring::None,
         }
+    }
+
+    /// Fits an encoder image into one strip tile: the artwork is scaled to
+    /// `SEGMENT_CONTENT_WIDTH` x `STRIP_HEIGHT` and placed `SEGMENT_CONTENT_X` in from the left
+    /// of a black `SEGMENT_WIDTH`-wide canvas.
+    ///
+    /// The tiles are drawn edge to edge on a continuous panel, so without this every image would
+    /// touch its neighbours; the black remainder of each tile is what separates them, and lines
+    /// the artwork up with the keys underneath.
+    pub fn letterbox_encoder_image(&self, image: DynamicImage) -> DynamicImage {
+        let (width, height) = (SEGMENT_WIDTH as u32, STRIP_HEIGHT as u32);
+        let content_width = SEGMENT_CONTENT_WIDTH as u32;
+
+        let content = image
+            .resize_exact(content_width, height, FilterType::Lanczos3)
+            .to_rgb8();
+
+        let mut canvas = RgbImage::from_pixel(width, height, Rgb([0, 0, 0]));
+        overlay(&mut canvas, &content, SEGMENT_CONTENT_X as i64, 0);
+
+        DynamicImage::ImageRgb8(canvas)
     }
 }
 
