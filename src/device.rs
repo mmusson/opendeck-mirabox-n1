@@ -1,8 +1,13 @@
 use data_url::DataUrl;
-use image::load_from_memory_with_format;
+use image::{DynamicImage, load_from_memory_with_format};
 use mirajazz::{device::Device, error::MirajazzError, state::DeviceStateUpdate};
 use openaction::{OUTBOUND_EVENT_MANAGER, SetImageEvent};
-use std::time::{Duration, SystemTime};
+use std::{
+    collections::HashMap,
+    sync::LazyLock,
+    time::{Duration, SystemTime},
+};
+use tokio::sync::RwLock;
 use tokio_util::sync::CancellationToken;
 
 use crate::{
@@ -167,6 +172,7 @@ pub async fn handle_error(id: &String, err: MirajazzError) -> bool {
 
     log::info!("Removing device {} from the list", id);
     DEVICES.write().await.remove(id);
+    forget_strip(id).await;
 
     log::info!("Finished clean-up for {}", id);
 
@@ -267,29 +273,61 @@ async fn device_events_task(candidate: &CandidateDevice) -> Result<(), MirajazzE
     Ok(())
 }
 
+/// The three encoder images, per device id. The strip is painted as one picture, so a change to
+/// any one encoder needs the other two to redraw with it — which means remembering them.
+static STRIP_SLOTS: LazyLock<RwLock<HashMap<String, [Option<DynamicImage>; ENCODER_COUNT]>>> =
+    LazyLock::new(|| RwLock::new(HashMap::new()));
+
+/// Stores one encoder's image (or clears it with `None`) and repaints the whole strip.
+async fn update_strip(
+    id: &str,
+    device: &Device,
+    kind: &Kind,
+    slot: usize,
+    image: Option<DynamicImage>,
+) -> Result<(), MirajazzError> {
+    if slot >= ENCODER_COUNT {
+        log::error!("Encoder position {slot} is out of range");
+        return Ok(());
+    }
+
+    let mut cache = STRIP_SLOTS.write().await;
+    let slots = cache.entry(id.to_string()).or_default();
+    slots[slot] = image;
+
+    // The composite goes to the first strip slot, which is not clipped to its own tile and
+    // covers the whole strip.
+    let composite = kind.compose_strip(slots);
+    device
+        .set_button_image(KEY_COUNT as u8, kind.strip_image_format(), composite)
+        .await?;
+    device.flush().await
+}
+
+/// Drops a device's remembered strip images, so a cleared device does not repaint stale ones.
+pub async fn forget_strip(id: &str) {
+    STRIP_SLOTS.write().await.remove(id);
+}
+
 /// Handles different combinations of "set image" event, including clearing the specific buttons and whole device
-pub async fn handle_set_image(device: &Device, evt: SetImageEvent) -> Result<(), MirajazzError> {
+pub async fn handle_set_image(
+    id: &str,
+    device: &Device,
+    evt: SetImageEvent,
+) -> Result<(), MirajazzError> {
     let kind = Kind::from_vid_pid(device.vid, device.pid).unwrap(); // Safe: device is already filtered
 
-    // Encoder ("knob"/button) images are drawn on the screen-strip segments, which live at device
-    // indices right after the keys. Keypad images use the position as-is.
+    // Encoder ("knob"/button) images live on the screen strip, which is painted as a whole rather
+    // than per position; keypad images are written straight to their own index.
     let is_encoder = evt.controller.as_deref() == Some("Encoder");
-    let device_index = |position: u8| -> u8 {
-        if is_encoder {
-            KEY_COUNT as u8 + position
-        } else {
-            position
-        }
-    };
-    let format = if is_encoder {
-        kind.encoder_image_format()
-    } else {
-        kind.image_format()
-    };
 
     match (evt.position, evt.image) {
         (Some(position), Some(image)) => {
-            log::info!("Setting image for {} {}", if is_encoder { "encoder" } else { "button" }, position);
+            log::info!(
+                "Setting image for {} {}",
+                if is_encoder { "encoder" } else { "button" },
+                position
+            );
 
             // OpenDeck sends image as a data url, so parse it using a library
             let url = DataUrl::process(image.as_str()).unwrap(); // Isn't expected to fail, so unwrap it is
@@ -303,25 +341,32 @@ pub async fn handle_set_image(device: &Device, evt: SetImageEvent) -> Result<(),
             }
 
             let image = load_from_memory_with_format(body.as_slice(), image::ImageFormat::Jpeg)?;
+            log::debug!(
+                "  source image is {}x{} ({} bytes)",
+                image.width(),
+                image.height(),
+                body.len()
+            );
 
-            // Strip tiles abut on a continuous panel, so the gap between them — and the
-            // alignment with the keys below — has to be baked into the image.
-            let image = if is_encoder {
-                kind.letterbox_encoder_image(image)
+            if is_encoder {
+                update_strip(id, device, &kind, position as usize, Some(image)).await?;
             } else {
-                image
-            };
-
-            device
-                .set_button_image(device_index(position), format, image)
-                .await?;
-            device.flush().await?;
+                device
+                    .set_button_image(position, kind.image_format(), image)
+                    .await?;
+                device.flush().await?;
+            }
         }
         (Some(position), None) => {
-            device.clear_button_image(device_index(position)).await?;
-            device.flush().await?;
+            if is_encoder {
+                update_strip(id, device, &kind, position as usize, None).await?;
+            } else {
+                device.clear_button_image(position).await?;
+                device.flush().await?;
+            }
         }
         (None, None) => {
+            forget_strip(id).await;
             device.clear_all_button_images().await?;
             device.flush().await?;
         }

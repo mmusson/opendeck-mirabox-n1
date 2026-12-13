@@ -52,7 +52,7 @@ impl openaction::GlobalEventHandler for GlobalEventHandler {
         let id = event.device.clone();
 
         if let Some(device) = DEVICES.read().await.get(&event.device) {
-            handle_set_image(device, event)
+            handle_set_image(&id, device, event)
                 .await
                 .map_err(async |err| handle_error(&id, err).await)
                 .ok();

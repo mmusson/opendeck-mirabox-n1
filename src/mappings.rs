@@ -15,39 +15,35 @@ pub const COL_COUNT: usize = 3;
 pub const KEY_COUNT: usize = ROW_COUNT * COL_COUNT;
 pub const ENCODER_COUNT: usize = 3;
 
-// Screen strip geometry, dialled in on hardware with `examples/strip_align.rs`, which draws the
-// same test pattern on the keys and the strip and lets each value be adjusted from the knob until
-// the two line up.
+// Screen strip geometry, dialled in on hardware with the probes in examples/.
 //
-// The strip is ONE continuous 420x80 display with no physical gaps. Each encoder's image is
-// drawn 1:1 at a fixed origin — 0, 150, 300, measured with `examples/strip_origins.rs` — so the
-// three tiles are 150 apart and any gap between them has to be part of the image itself.
+// The strip is ONE continuous 420x80 display with no physical gaps. The firmware exposes it as
+// three slots at fixed origins (0, 150, 300, measured with `examples/strip_origins.rs`), but
+// those tiles are a dead end for layout: a key column does not line up with a tile, it straddles
+// the boundary, so no amount of padding inside tile N can put its artwork over key N.
 //
-// 150 is also the key column pitch (19mm at 7.92 px/mm), which is what makes this work: because
-// the tiles repeat on the same pitch as the keys, one inset aligns all three.
+// What makes it tractable is that a write to the FIRST slot is not clipped to its tile — a
+// full-width image sent there covers the whole strip and takes precedence over the other two
+// (seen on hardware, where a 420px ruler in slot 0 painted over the markers in slots 1 and 2).
 //
-// The strip's left edge lines up with the LIT edge of the first key image, not with the keycap,
-// so the artwork starts at x=0 with no inset: tile N's origin already sits over key column N's
-// image. The artwork is one key's lit area, 14mm = 111px, and the remaining 39px at the right of
-// each tile is black — that padding is what reads as the gap between the three images.
-//
-// The last tile is truncated: the panel ends at 420, so only 120 of its 150 px are visible. The
-// artwork ends at 415, inside that, but anything relying on the full width would be cut.
+// So the strip is treated as one canvas: all three encoder images are composited at their own x
+// positions and written as a single image to slot 0. Columns are free-standing coordinates
+// rather than multiples of a tile width, and the black between them is the gap.
 pub const STRIP_WIDTH: usize = 420;
 pub const STRIP_HEIGHT: usize = 80;
-pub const SEGMENT_WIDTH: usize = 150;
 
-/// Visible width of the artwork inside each strip tile: one key's lit area, so a strip image
-/// matches the key image below it.
-pub const SEGMENT_CONTENT_WIDTH: usize = 111;
+/// Where each encoder's artwork starts on the strip. Independent values, because the hardware's
+/// tile boundaries have nothing to do with where the key columns fall. Measured against the keys
+/// themselves with `examples/strip_cols.rs`, which draws the same outline on the strip and on the
+/// key below it: the spacing is 149, not the 150 of the tile origins.
+pub const STRIP_COLUMN_X: [usize; ENCODER_COUNT] = [0, 149, 298];
 
-/// Left inset of the artwork within its tile. Zero: the strip's left edge is already level with
-/// the first key image's left edge, so the artwork is flush and all the padding falls right.
-pub const SEGMENT_CONTENT_X: usize = 0;
+/// Width of each encoder's artwork, measured the same way: the strip is shorter than the keys'
+/// pitch would suggest, so a column is narrower than a key's lit area.
+pub const STRIP_COLUMN_WIDTH: usize = 84;
 
-// The artwork must fit inside its tile, and inside the truncated last one.
-const _: () = assert!(SEGMENT_CONTENT_X + SEGMENT_CONTENT_WIDTH <= SEGMENT_WIDTH);
-const _: () = assert!(2 * SEGMENT_WIDTH + SEGMENT_CONTENT_X + SEGMENT_CONTENT_WIDTH <= STRIP_WIDTH);
+// Every column has to land on the canvas.
+const _: () = assert!(STRIP_COLUMN_X[ENCODER_COUNT - 1] + STRIP_COLUMN_WIDTH <= STRIP_WIDTH);
 
 #[derive(Debug, Clone)]
 pub enum Kind {
@@ -134,36 +130,39 @@ impl Kind {
         }
     }
 
-    /// Image format for the screen-strip segments (one slot per encoder). The strip shares the
-    /// keys' image protocol; segments live at device indices KEY_COUNT + encoder_position.
-    ///
-    /// This is the whole tile, not the visible artwork — see `letterbox_encoder_image`.
-    pub fn encoder_image_format(&self) -> ImageFormat {
+    /// Format for the whole screen strip, written as one image to the FIRST strip slot (device
+    /// index `KEY_COUNT`). The strip shares the keys' image protocol.
+    pub fn strip_image_format(&self) -> ImageFormat {
         ImageFormat {
             mode: ImageMode::JPEG,
-            size: (SEGMENT_WIDTH, STRIP_HEIGHT),
+            size: (STRIP_WIDTH, STRIP_HEIGHT),
             rotation: ImageRotation::Rot0,
             mirror: ImageMirroring::None,
         }
     }
 
-    /// Fits an encoder image into one strip tile: the artwork is scaled to
-    /// `SEGMENT_CONTENT_WIDTH` x `STRIP_HEIGHT` and placed `SEGMENT_CONTENT_X` in from the left
-    /// of a black `SEGMENT_WIDTH`-wide canvas.
+    /// Paints the three encoder images onto one strip-wide canvas, each in its own column. Empty
+    /// slots stay black, which is also the gap between columns, so the whole strip can be written
+    /// in a single operation.
     ///
-    /// The tiles are drawn edge to edge on a continuous panel, so without this every image would
-    /// touch its neighbours; the black remainder of each tile is what separates them, and lines
-    /// the artwork up with the keys underneath.
-    pub fn letterbox_encoder_image(&self, image: DynamicImage) -> DynamicImage {
-        let (width, height) = (SEGMENT_WIDTH as u32, STRIP_HEIGHT as u32);
-        let content_width = SEGMENT_CONTENT_WIDTH as u32;
+    /// OpenDeck renders encoder artwork at 200x100 — 2:1 — while a column here is 84x80, very
+    /// nearly square. `resize` fits the source inside the column instead of stretching it to fill,
+    /// so a 2:1 image lands as 84x42 centred vertically with black above and below. Nothing is
+    /// cropped and nothing is distorted; the cost is that a wide image does not use the strip's
+    /// full height. (To fill the height instead, at the price of losing about half the width,
+    /// scale by height and crop the sides.)
+    pub fn compose_strip(&self, slots: &[Option<DynamicImage>; ENCODER_COUNT]) -> DynamicImage {
+        let (column, height) = (STRIP_COLUMN_WIDTH as u32, STRIP_HEIGHT as u32);
+        let mut canvas = RgbImage::from_pixel(STRIP_WIDTH as u32, height, Rgb([0, 0, 0]));
 
-        let content = image
-            .resize_exact(content_width, height, FilterType::Lanczos3)
-            .to_rgb8();
+        for (slot, x) in slots.iter().zip(STRIP_COLUMN_X) {
+            let Some(image) = slot else { continue };
 
-        let mut canvas = RgbImage::from_pixel(width, height, Rgb([0, 0, 0]));
-        overlay(&mut canvas, &content, SEGMENT_CONTENT_X as i64, 0);
+            let art = image.resize(column, height, FilterType::Lanczos3).to_rgb8();
+            let x = x as i64 + (column.saturating_sub(art.width()) / 2) as i64;
+            let y = (height.saturating_sub(art.height()) / 2) as i64;
+            overlay(&mut canvas, &art, x, y);
+        }
 
         DynamicImage::ImageRgb8(canvas)
     }
