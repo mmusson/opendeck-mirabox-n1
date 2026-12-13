@@ -1,4 +1,7 @@
-use image::{DynamicImage, Rgb, RgbImage, imageops::FilterType, imageops::overlay};
+use image::{
+    DynamicImage, Rgb, RgbImage,
+    imageops::{FilterType, crop_imm, overlay},
+};
 use mirajazz::{
     device::DeviceQuery,
     types::{HidDeviceInfo, ImageFormat, ImageMirroring, ImageMode, ImageRotation},
@@ -145,12 +148,19 @@ impl Kind {
     /// slots stay black, which is also the gap between columns, so the whole strip can be written
     /// in a single operation.
     ///
-    /// OpenDeck renders encoder artwork at 200x100 — 2:1 — while a column here is 84x80, very
-    /// nearly square. `resize` fits the source inside the column instead of stretching it to fill,
-    /// so a 2:1 image lands as 84x42 centred vertically with black above and below. Nothing is
-    /// cropped and nothing is distorted; the cost is that a wide image does not use the strip's
-    /// full height. (To fill the height instead, at the price of losing about half the width,
-    /// scale by height and crop the sides.)
+    /// OpenDeck renders every encoder image at 200x100 — 2:1 — while a column here is 84x80, very
+    /// nearly square, and it puts two quite different things in that canvas:
+    ///
+    ///   * an action icon, drawn as a square tile centred with wide blank margins either side;
+    ///   * a dial readout (title, icon, value, progress bar) that uses the full 2:1 width.
+    ///
+    /// Neither a plain fit nor a plain centre-crop handles both: fitting shrinks an icon's blank
+    /// margins along with the icon, and cropping to the column's aspect slices the ends off a
+    /// dial readout.
+    ///
+    /// So the background margin is measured and discarded first, and only what is left is fitted
+    /// into the column. An icon loses its padding and fills the strip's height; a dial readout has
+    /// no padding to lose, so it is scaled down whole and centred, with nothing cut off.
     pub fn compose_strip(&self, slots: &[Option<DynamicImage>; ENCODER_COUNT]) -> DynamicImage {
         let (column, height) = (STRIP_COLUMN_WIDTH as u32, STRIP_HEIGHT as u32);
         let mut canvas = RgbImage::from_pixel(STRIP_WIDTH as u32, height, Rgb([0, 0, 0]));
@@ -158,7 +168,13 @@ impl Kind {
         for (slot, x) in slots.iter().zip(STRIP_COLUMN_X) {
             let Some(image) = slot else { continue };
 
-            let art = image.resize(column, height, FilterType::Lanczos3).to_rgb8();
+            let source = image.to_rgb8();
+            let (cx, cy, cw, ch) = content_bounds(&source);
+            let content = crop_imm(&source, cx, cy, cw, ch).to_image();
+
+            let art = DynamicImage::ImageRgb8(content)
+                .resize(column, height, FilterType::Lanczos3)
+                .to_rgb8();
             let x = x as i64 + (column.saturating_sub(art.width()) / 2) as i64;
             let y = (height.saturating_sub(art.height()) / 2) as i64;
             overlay(&mut canvas, &art, x, y);
@@ -168,9 +184,49 @@ impl Kind {
     }
 }
 
+/// How far a channel may stray from the background colour and still count as background. JPEG
+/// ringing puts a few units of noise into what was a flat fill, so an exact match is too strict.
+const BACKGROUND_TOLERANCE: i32 = 12;
+
+/// The bounding box of everything that is not background, as `(x, y, width, height)`.
+///
+/// The background colour is taken from the top-left pixel, which is margin in every layout
+/// OpenDeck produces. An image that is entirely background returns its own full bounds, so a
+/// blank slot is still drawn blank rather than collapsing to nothing.
+fn content_bounds(image: &RgbImage) -> (u32, u32, u32, u32) {
+    let background = *image.get_pixel(0, 0);
+    let is_background = |pixel: &Rgb<u8>| {
+        pixel
+            .0
+            .iter()
+            .zip(background.0)
+            .all(|(a, b)| (*a as i32 - b as i32).abs() <= BACKGROUND_TOLERANCE)
+    };
+
+    let (mut left, mut top) = (u32::MAX, u32::MAX);
+    let (mut right, mut bottom) = (0u32, 0u32);
+
+    for (x, y, pixel) in image.enumerate_pixels() {
+        if is_background(pixel) {
+            continue;
+        }
+        left = left.min(x);
+        top = top.min(y);
+        right = right.max(x);
+        bottom = bottom.max(y);
+    }
+
+    if left == u32::MAX {
+        return (0, 0, image.width(), image.height());
+    }
+
+    (left, top, right - left + 1, bottom - top + 1)
+}
+
 #[derive(Debug, Clone)]
 pub struct CandidateDevice {
     pub id: String,
     pub dev: HidDeviceInfo,
     pub kind: Kind,
 }
+
