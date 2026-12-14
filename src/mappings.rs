@@ -7,7 +7,8 @@ use mirajazz::{
     types::{HidDeviceInfo, ImageFormat, ImageMirroring, ImageMode, ImageRotation},
 };
 
-// Must be unique between all the plugins, 2 characters long and match `DeviceNamespace` field in `manifest.json`
+/// Must be unique between all the plugins, 2 characters long and match `DeviceNamespace` field in
+/// `manifest.json`
 pub const DEVICE_NAMESPACE: &str = "n1";
 
 // Mirabox N1: 15 LCD keys arranged like a numpad — 5 rows x 3 columns.
@@ -18,31 +19,21 @@ pub const COL_COUNT: usize = 3;
 pub const KEY_COUNT: usize = ROW_COUNT * COL_COUNT;
 pub const ENCODER_COUNT: usize = 3;
 
-// Screen strip geometry, dialled in on hardware with the probes in examples/.
+// The strip is one continuous 420x80 physical display. The firmware exposes it as three slots at
+// fixed origins 0, 150, 300, but those tiles do not line up with the physical controls.
 //
-// The strip is ONE continuous 420x80 display with no physical gaps. The firmware exposes it as
-// three slots at fixed origins (0, 150, 300, measured with `examples/strip_origins.rs`), but
-// those tiles are a dead end for layout: a key column does not line up with a tile, it straddles
-// the boundary, so no amount of padding inside tile N can put its artwork over key N.
-//
-// What makes it tractable is that a write to the FIRST slot is not clipped to its tile — a
-// full-width image sent there covers the whole strip and takes precedence over the other two
-// (seen on hardware, where a 420px ruler in slot 0 painted over the markers in slots 1 and 2).
-//
-// So the strip is treated as one canvas: all three encoder images are composited at their own x
-// positions and written as a single image to slot 0. Columns are free-standing coordinates
-// rather than multiples of a tile width, and the black between them is the gap.
+// However, a write to the first slot is not clipped to its tile so a full-width image sent there
+// covers the whole strip and takes precedence over the other two slots. Treat as one canvas: all
+// three encoder images are composited at their own x positions and written as a single image to
+// slot 0. Columns are free-standing coordinates rather than multiples of a tile width.
 pub const STRIP_WIDTH: usize = 420;
 pub const STRIP_HEIGHT: usize = 80;
 
-/// Where each encoder's artwork starts on the strip. Independent values, because the hardware's
-/// tile boundaries have nothing to do with where the key columns fall. Measured against the keys
-/// themselves with `examples/strip_cols.rs`, which draws the same outline on the strip and on the
-/// key below it: the spacing is 149, not the 150 of the tile origins.
+/// Where each encoder's artwork starts on the strip. These positions align the encoder images with
+/// the button images below.
 pub const STRIP_COLUMN_X: [usize; ENCODER_COUNT] = [0, 149, 298];
 
-/// Width of each encoder's artwork, measured the same way: the strip is shorter than the keys'
-/// pitch would suggest, so a column is narrower than a key's lit area.
+/// Width of each encoder's artwork.
 pub const STRIP_COLUMN_WIDTH: usize = 84;
 
 // Every column has to land on the canvas.
