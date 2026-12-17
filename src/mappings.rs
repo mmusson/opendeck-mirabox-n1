@@ -19,25 +19,52 @@ pub const COL_COUNT: usize = 3;
 pub const KEY_COUNT: usize = ROW_COUNT * COL_COUNT;
 pub const ENCODER_COUNT: usize = 3;
 
-// The strip is one continuous 420x80 physical display. The firmware exposes it as three slots at
-// fixed origins 0, 150, 300, but those tiles do not line up with the physical controls.
+// The strip is one continuous 384x80 physical display. The firmware exposes it as three slots at
+// fixed origins 0, 150, 300, which is also the pitch of the controls above it.
 //
-// However, a write to the first slot is not clipped to its tile so a full-width image sent there
-// covers the whole strip and takes precedence over the other two slots. Treat as one canvas: all
+// A write to the first slot is not clipped to its tile, so a full-width image sent there covers
+// the whole strip and takes precedence over the other two slots. Treat it as one canvas: all
 // three encoder images are composited at their own x positions and written as a single image to
-// slot 0. Columns are free-standing coordinates rather than multiples of a tile width.
-pub const STRIP_WIDTH: usize = 420;
+// slot 0.
+//
+// The width was measured with `examples/strip_width.rs`, which holds a feature's pixel size fixed
+// while changing the declared width of the image around it. The feature's physical size did not
+// change, so the panel does not scale what it is sent: anything past 384 is simply dropped.
+pub const STRIP_WIDTH: usize = 384;
 pub const STRIP_HEIGHT: usize = 80;
 
-/// Where each encoder's artwork starts on the strip. These positions align the encoder images with
-/// the button images below.
-pub const STRIP_COLUMN_X: [usize; ENCODER_COUNT] = [0, 149, 298];
+/// Where each encoder's column starts. One column per control, at the controls' own pitch.
+pub const STRIP_COLUMN_X: [usize; ENCODER_COUNT] = [0, 150, 300];
 
-/// Width of each encoder's artwork.
+/// Width of a column: an icon plus the margin either side, `6 + STRIP_ICON_SIZE + 6`.
 pub const STRIP_COLUMN_WIDTH: usize = 84;
 
-// Every column has to land on the canvas.
+/// Where a dial readout starts, and how wide it may be. A readout is not a square tile and has
+/// nothing to gain from sitting inside a column, so it takes the margins as well — and the last
+/// one, which has no neighbour to its right, reaches back into the gap on its left and runs to
+/// the end of the panel. These spans tile the strip exactly: 84 + 66 + 84 + 33 + 117 = 384.
+pub const STRIP_READOUT_X: [usize; ENCODER_COUNT] = [0, 150, 267];
+pub const STRIP_READOUT_WIDTH: [usize; ENCODER_COUNT] = [84, 84, 117];
+
+// Every column and readout has to land on the canvas.
 const _: () = assert!(STRIP_COLUMN_X[ENCODER_COUNT - 1] + STRIP_COLUMN_WIDTH <= STRIP_WIDTH);
+const _: () =
+    assert!(STRIP_READOUT_X[ENCODER_COUNT - 1] + STRIP_READOUT_WIDTH[ENCODER_COUNT - 1] <= STRIP_WIDTH);
+
+/// Side of an icon on the strip. OpenDeck draws an action's icon into a 72x72 tile inside its
+/// 200x100 encoder canvas, so an icon is given a square of its own here too, centred in the
+/// column rather than stretched to its full width. Matching that 72 exactly keeps the icon
+/// pixel-for-pixel: OpenDeck scales it down with a nearest-neighbour filter, so scaling it back
+/// up here only coarsens what is already there.
+pub const STRIP_ICON_SIZE: u32 = 72;
+
+/// How wide a source's content may be, relative to its height, and still be treated as an icon.
+/// An icon's tile is square or near enough; a dial readout is wider than 2:1, and is fitted to
+/// the column instead so none of it is lost.
+const STRIP_ICON_MAX_ASPECT: u32 = 2;
+
+const _: () = assert!(STRIP_ICON_SIZE as usize <= STRIP_COLUMN_WIDTH);
+const _: () = assert!(STRIP_ICON_SIZE as usize <= STRIP_HEIGHT);
 
 #[derive(Debug, Clone)]
 pub enum Kind {
@@ -114,11 +141,14 @@ impl Kind {
     }
 
     pub fn image_format(&self) -> ImageFormat {
-        // Dialled in with `examples/strip_align.rs`: at the previous 108x104 the panel clipped the
-        // image on the right and, badly, at the bottom. 96x88 is the largest that lands whole.
+        // Dialled in on hardware with `examples/key_size.rs`. The lit area is about 106x104 and
+        // the image is anchored at its top-left, so anything smaller leaves dead space along the
+        // right and bottom — obvious on an icon with a dark surround, invisible on full-bleed
+        // artwork. OpenDeck's key artwork is square (144x144), so the format is kept square too:
+        // a shorter image squashes every key vertically. 104 is the largest square that fits.
         ImageFormat {
             mode: ImageMode::JPEG,
-            size: (96, 88),
+            size: (104, 104),
             rotation: ImageRotation::Rot0,
             mirror: ImageMirroring::None,
         }
@@ -149,24 +179,53 @@ impl Kind {
     /// margins along with the icon, and cropping to the column's aspect slices the ends off a
     /// dial readout.
     ///
-    /// So the background margin is measured and discarded first, and only what is left is fitted
-    /// into the column. An icon loses its padding and fills the strip's height; a dial readout has
-    /// no padding to lose, so it is scaled down whole and centred, with nothing cut off.
+    /// So the background margin is measured and discarded first, and what happens next depends on
+    /// the shape of what is left:
+    ///
+    ///   * an icon gets a SQUARE crop around its content, scaled to `STRIP_ICON_SIZE`. Its tile
+    ///     is square on OpenDeck's side, so keeping it square here stops a logo with empty bands
+    ///     above and below from being treated as a wide image and left short;
+    ///   * anything wider than `STRIP_ICON_MAX_ASPECT` — a dial readout — keeps its aspect ratio
+    ///     and is fitted to its readout span, letterboxed above and below. Cropping it square
+    ///     would throw away most of the readout, and stretching it distorted the speaker glyph
+    ///     and the bar; the wider span for the last slot buys back most of the size that fitting
+    ///     costs.
+    ///
+    /// The two cases also get different room. An icon is centred in its column, under its
+    /// control; a readout takes the wider span, which for the last slot reaches into the gap on
+    /// its left and out to the end of the panel.
     pub fn compose_strip(&self, slots: &[Option<DynamicImage>; ENCODER_COUNT]) -> DynamicImage {
-        let (column, height) = (STRIP_COLUMN_WIDTH as u32, STRIP_HEIGHT as u32);
+        let height = STRIP_HEIGHT as u32;
         let mut canvas = RgbImage::from_pixel(STRIP_WIDTH as u32, height, Rgb([0, 0, 0]));
 
-        for (slot, x) in slots.iter().zip(STRIP_COLUMN_X) {
+        for (i, slot) in slots.iter().enumerate() {
             let Some(image) = slot else { continue };
 
             let source = image.to_rgb8();
+            let (sw, sh) = (source.width(), source.height());
             let (cx, cy, cw, ch) = content_bounds(&source);
-            let content = crop_imm(&source, cx, cy, cw, ch).to_image();
 
-            let art = DynamicImage::ImageRgb8(content)
-                .resize(column, height, FilterType::Lanczos3)
-                .to_rgb8();
-            let x = x as i64 + (column.saturating_sub(art.width()) / 2) as i64;
+            let (art, span_x, span_w) = if cw <= ch * STRIP_ICON_MAX_ASPECT {
+                // Square the crop up around the content, then scale it to the icon size.
+                let side = cw.max(ch).min(sw.min(sh));
+                let x = (cx + cw / 2).saturating_sub(side / 2).min(sw - side);
+                let y = (cy + ch / 2).saturating_sub(side / 2).min(sh - side);
+
+                let art = DynamicImage::ImageRgb8(crop_imm(&source, x, y, side, side).to_image())
+                    .resize_exact(STRIP_ICON_SIZE, STRIP_ICON_SIZE, FilterType::Lanczos3)
+                    .to_rgb8();
+
+                (art, STRIP_COLUMN_X[i] as u32, STRIP_COLUMN_WIDTH as u32)
+            } else {
+                let span = STRIP_READOUT_WIDTH[i] as u32;
+                let art = DynamicImage::ImageRgb8(crop_imm(&source, cx, cy, cw, ch).to_image())
+                    .resize(span, height, FilterType::Lanczos3)
+                    .to_rgb8();
+
+                (art, STRIP_READOUT_X[i] as u32, span)
+            };
+
+            let x = (span_x + span_w.saturating_sub(art.width()) / 2) as i64;
             let y = (height.saturating_sub(art.height()) / 2) as i64;
             overlay(&mut canvas, &art, x, y);
         }
@@ -219,5 +278,102 @@ pub struct CandidateDevice {
     pub id: String,
     pub dev: HidDeviceInfo,
     pub kind: Kind,
+}
+
+
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const BG: Rgb<u8> = Rgb([0, 0, 0]);
+    const INK: Rgb<u8> = Rgb([200, 60, 255]);
+
+    /// An encoder canvas with a block of content at the given position and size.
+    fn canvas(x0: u32, y0: u32, w: u32, h: u32) -> DynamicImage {
+        DynamicImage::ImageRgb8(RgbImage::from_fn(200, 100, |x, y| {
+            if x >= x0 && y >= y0 && x < x0 + w && y < y0 + h { INK } else { BG }
+        }))
+    }
+
+    /// The bounding box of inked pixels in a composed strip. Lanczos scaling rings a few units
+    /// either side of a hard edge, so anything near black is treated as background.
+    fn ink_bounds(strip: &DynamicImage) -> (u32, u32, u32, u32) {
+        let rgb = strip.to_rgb8();
+        let (mut l, mut t, mut r, mut b) = (u32::MAX, u32::MAX, 0, 0);
+        for (x, y, p) in rgb.enumerate_pixels() {
+            if p.0.iter().all(|c| *c < 64) {
+                continue;
+            }
+            l = l.min(x);
+            t = t.min(y);
+            r = r.max(x);
+            b = b.max(y);
+        }
+        (l, t, r - l + 1, b - t + 1)
+    }
+
+    fn compose_one(slot: usize, image: DynamicImage) -> DynamicImage {
+        let mut slots: [Option<DynamicImage>; ENCODER_COUNT] = Default::default();
+        slots[slot] = Some(image);
+        Kind::N1.compose_strip(&slots)
+    }
+
+    #[test]
+    fn a_square_icon_becomes_a_square_tile_centred_in_its_column() {
+        // OpenDeck's icon tile: 72x72 centred in the 200x100 canvas.
+        let strip = compose_one(0, canvas(64, 14, 72, 72));
+        let (x, y, w, h) = ink_bounds(&strip);
+
+        let inset = (STRIP_COLUMN_WIDTH as u32 - STRIP_ICON_SIZE) / 2;
+        assert_eq!((w, h), (STRIP_ICON_SIZE, STRIP_ICON_SIZE));
+        assert_eq!(x, inset, "centred in the column");
+        assert_eq!(y, (STRIP_HEIGHT as u32 - STRIP_ICON_SIZE) / 2, "centred vertically");
+    }
+
+    #[test]
+    fn an_icon_with_empty_bands_is_still_squared_up() {
+        // A logo that only inks 72x47 of its square tile must not be treated as a wide image.
+        let strip = compose_one(1, canvas(64, 25, 72, 47));
+        let (x, _, w, h) = ink_bounds(&strip);
+
+        // The ink keeps its own proportions inside the square tile, so it is 47/72 of the icon
+        // size tall, give or take the filter's edge spread.
+        let expected = 47 * STRIP_ICON_SIZE / 72;
+        assert_eq!(w, STRIP_ICON_SIZE);
+        assert!(h.abs_diff(expected) <= 2, "expected about {expected} tall, got {h}");
+        assert_eq!(x, STRIP_COLUMN_X[1] as u32 + (STRIP_COLUMN_WIDTH as u32 - STRIP_ICON_SIZE) / 2);
+    }
+
+    #[test]
+    fn a_wide_readout_fills_its_span_keeping_its_aspect() {
+        // The volume dial: 168x72, wider than 2:1. It takes the full width of the last slot's
+        // span — which reaches the panel's end — and is letterboxed rather than distorted.
+        let strip = compose_one(2, canvas(16, 16, 168, 72));
+        let (x, y, w, h) = ink_bounds(&strip);
+
+        let span = STRIP_READOUT_WIDTH[2] as u32;
+        let expected = 72 * span / 168;
+
+        assert_eq!(w, span);
+        assert_eq!(x, STRIP_READOUT_X[2] as u32);
+        assert_eq!(x + w, STRIP_WIDTH as u32, "reaches the end of the panel");
+        assert!(h.abs_diff(expected) <= 2, "expected about {expected} tall, got {h}");
+        assert!(
+            y.abs_diff((STRIP_HEIGHT as u32 - h) / 2) <= 1,
+            "letterboxed evenly, got y {y} for height {h}"
+        );
+    }
+
+    #[test]
+    fn an_icon_in_the_last_slot_stays_under_its_control() {
+        // The wider readout span must not drag a plain icon off to the left.
+        let strip = compose_one(2, canvas(64, 14, 72, 72));
+        let (x, _, w, _) = ink_bounds(&strip);
+
+        let inset = (STRIP_COLUMN_WIDTH as u32 - STRIP_ICON_SIZE) / 2;
+        assert_eq!(w, STRIP_ICON_SIZE);
+        assert_eq!(x, STRIP_COLUMN_X[2] as u32 + inset);
+    }
 }
 
