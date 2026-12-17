@@ -357,6 +357,9 @@ pub async fn handle_set_image(
                 body.len()
             );
 
+            // An image comes through as 72x72 embedded in the larger image from OpenDeck, but an
+            // encoder rendered image uses the full 200x100 space. We need to handle these cases
+            // differently so each displays well in the space available.
             if is_encoder {
                 update_strip(id, device, &kind, position as usize, Some(image)).await?;
             } else {
