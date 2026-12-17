@@ -6,7 +6,9 @@ edition = "2024"
 [dependencies]
 data-url = "0.3.1"
 futures-lite = "2.6.0"
-image = { version = "0.25.6", default-features = false, features = ["bmp", "jpeg"] }
+# png is needed as well as jpeg: OpenDeck re-encodes encoder images to JPEG but passes key
+# images through exactly as its frontend produced them, and `canvas.toDataURL()` defaults to PNG.
+image = { version = "0.25.6", default-features = false, features = ["bmp", "jpeg", "png"] }
 log = "0.4.27"
 mirajazz = "0.15.1"
 openaction = "1.1.5"

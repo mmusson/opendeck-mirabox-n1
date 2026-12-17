@@ -1,5 +1,5 @@
 use data_url::DataUrl;
-use image::{DynamicImage, load_from_memory_with_format};
+use image::{DynamicImage, load_from_memory};
 use mirajazz::{device::Device, error::MirajazzError, state::DeviceStateUpdate};
 use openaction::{OUTBOUND_EVENT_MANAGER, SetImageEvent};
 use std::{
@@ -333,14 +333,23 @@ pub async fn handle_set_image(
             let url = DataUrl::process(image.as_str()).unwrap(); // Isn't expected to fail, so unwrap it is
             let (body, _fragment) = url.decode_to_vec().unwrap(); // Same here
 
-            // Allow only image/jpeg mime for now
-            if url.mime_type().subtype != "jpeg" {
-                log::error!("Incorrect mime type: {}", url.mime_type());
-
-                return Ok(()); // Not a fatal error, enough to just log it
-            }
-
-            let image = load_from_memory_with_format(body.as_slice(), image::ImageFormat::Jpeg)?;
+            // The payload's declared mime type can't be trusted: OpenDeck re-encodes encoder
+            // images to JPEG, but passes key images through exactly as its frontend produced
+            // them, which may be PNG and may carry no media type at all — a data URL without one
+            // parses as text/plain. So the format is taken from the bytes instead, and only a
+            // payload that will not decode as an image is refused.
+            let image = match load_from_memory(body.as_slice()) {
+                Ok(image) => image,
+                Err(error) => {
+                    log::error!(
+                        "Undecodable image for {} {position} ({}, {} bytes): {error}",
+                        if is_encoder { "encoder" } else { "button" },
+                        url.mime_type(),
+                        body.len()
+                    );
+                    return Ok(()); // Not a fatal error, enough to just log it
+                }
+            };
             log::debug!(
                 "  source image is {}x{} ({} bytes)",
                 image.width(),
